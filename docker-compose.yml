@@ -1,0 +1,72 @@
+# Production-safe compose with explicit healthchecks and dependency ordering.
+# - DB uses postgres:15-alpine with pg_isready healthcheck.
+# - App waits for DB healthy, exposes actuator health for infra.
+# - Secrets/env are read from the environment (or .env), not hard-coded.
+
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: user-mgmt-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USERNAME:-user_mgmt}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-secure_db_pass}
+      POSTGRES_DB: ${DB_NAME:-user_mgmt_db}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      # pg_isready exits 0 when server is accepting connections
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-user_mgmt} -d ${DB_NAME:-user_mgmt_db} -h 127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: usermanagement-app:latest
+    container_name: user-mgmt-app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # Spring profile
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-prod}
+
+      # Datasource (point to service name 'db')
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${DB_NAME:-user_mgmt_db}
+      SPRING_DATASOURCE_USERNAME: ${DB_USERNAME:-user_mgmt}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:-secure_db_pass}
+
+      # JWT secret (raw UTF-8 string; NOT base64 unless prefixed with base64:)
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-VERY_LONG_AND_COMPLEX_SECRET_KEY_FOR_TOKEN_SIGNING}
+
+      # Mail settings (use real SMTP in prod, not hard-coded)
+      MAIL_HOST: ${MAIL_HOST:-smtp.testing.com}
+      MAIL_PORT: ${MAIL_PORT:-587}
+      MAIL_USERNAME: ${MAIL_USERNAME:-test@example.com}
+      MAIL_PASSWORD: ${MAIL_PASSWORD:-password}
+
+      # Optional: bind app CORS origins (comma-separated)
+      APP_CORS_ALLOWED_ORIGINS: ${APP_CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+
+      # JVM tuning (can override at runtime)
+      JAVA_OPTS: ${JAVA_OPTS:--XX:MaxRAMPercentage=75 -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError}
+
+    ports:
+      - "8080:8080"
+
+    healthcheck:
+      # Hit Spring Boot actuator health; requires actuator dependency
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/actuator/health | grep -q '\"status\":\"UP\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+volumes:
+  pg_data:
